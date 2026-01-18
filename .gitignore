@@ -1,6 +1,7 @@
 # venv
 .venv/
 venv/
+virtualenv/
 
 # env
 .env
@@ -16,3 +17,4 @@ __pycache__/
 # outputs
 *.csv
 *.json
+/input_file.docx
