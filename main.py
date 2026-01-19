@@ -5,6 +5,8 @@ from yandexgptlite import YandexGPTLite
 from dotenv import load_dotenv, find_dotenv
 from pathlib import Path
 from docx.opc.exceptions import PackageNotFoundError
+import requests
+import sys
 
 # Подгружаем переменные окружения
 load_dotenv(find_dotenv())
@@ -22,25 +24,56 @@ DOCX_PATH = BASE_DIR / "input_file.docx"
 OUT_CSV = BASE_DIR / "output.csv"
 
 # Для теста можно прогонять только первые N пунктов
-LIMIT = 2
+LIMIT = 12
 
 # Температура для LLM
 TEMPERATURE = 0.7
-# LLM = YandexGPTLite(folder=os.getenv("YANDEX_FOLDER_ID"), token=os.getenv("YANDEX_API_KEY"))
+
+# Получение LLM модели
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "yandex").lower()
+ACTIVE_PROVIDER = LLM_PROVIDER
+YANDEX_LLM = None
+
+OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
 
 
-def build_llm() -> YandexGPTLite | None:
+def validate_provider_envs() -> None:
     """
-    Создаём LLM-клиент, если в окружении есть ключи.
-    Если ключей нет — вернём None, чтобы скрипт не падал при тесте парсинга.
+    Проверяем обязательные переменные окружения для выбранного провайдера.
     """
+    if LLM_PROVIDER == "yandex":
+        required = ["YANDEX_FOLDER_ID", "YANDEX_API_KEY"]
+    elif LLM_PROVIDER == "openai":
+        required = ["OPENAI_API_KEY"]
+    else:
+        raise RuntimeError(
+            "Неподдерживаемый LLM_PROVIDER. Используйте 'yandex' или 'openai'."
+        )
+
+    missing = [name for name in required if not os.getenv(name)]
+    if missing:
+        joined = ", ".join(missing)
+        raise RuntimeError(
+            f"Отсутствуют необходимые переменные среды для '{LLM_PROVIDER}': {joined}"
+        )
+
+
+def build_yandex_llm() -> YandexGPTLite:
     folder_id = os.getenv("YANDEX_FOLDER_ID")
     api_key = os.getenv("YANDEX_API_KEY")
-
-    if not folder_id or not api_key:
-        return None
-
     return YandexGPTLite(folder=folder_id, token=api_key)
+
+
+def init_llm_provider() -> None:
+    """
+    Инициализируем провайдера один раз при старте.
+    """
+    global ACTIVE_PROVIDER, YANDEX_LLM
+    validate_provider_envs()
+    ACTIVE_PROVIDER = LLM_PROVIDER
+    if ACTIVE_PROVIDER == "yandex":
+        YANDEX_LLM = build_yandex_llm()
 
 
 def is_list_item(paragraph) -> bool:
@@ -119,7 +152,6 @@ def extract_items_with_sections(docx_path: str) -> list[tuple[str, int, str]]:
 def generate_video_prompt(section: str, paragraph_text: str, temperature: float = 0.7) -> str:
     """
     Просим LLM сгенерировать 1 prompt на английском.
-    Если LLM не настроен (нет ключей) — вернём заглушку, чтобы пайплайн не падал.
     """
     prompt = PROMPT_FILE.read_text(encoding="utf-8")
 
@@ -127,14 +159,38 @@ def generate_video_prompt(section: str, paragraph_text: str, temperature: float 
     section_line = f"\n\nSection: {section}" if section else ""
     system_prompt = f"{prompt}{section_line}\nReturn ONLY the final prompt in English."
 
-    llm = build_llm()
+    if ACTIVE_PROVIDER == "yandex":
+        if YANDEX_LLM is None:
+            raise RuntimeError("Yandex LLM не инициализирован.")
+        raw = YANDEX_LLM.create_completion(
+            paragraph_text,
+            temperature=temperature,
+            system_prompt=system_prompt,
+        )
+        return raw.strip()
 
-    if llm is None:
-        return "[LLM_NOT_CONFIGURED]"
+    if ACTIVE_PROVIDER == "openai":
+        api_key = os.getenv("OPENAI_API_KEY")
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": OPENAI_MODEL,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": paragraph_text},
+            ],
+        }
+        resp = requests.post(OPENAI_API_URL, headers=headers, json=payload, timeout=60)
+        if resp.status_code != 200:
+            raise RuntimeError(f"OpenAI API error: {resp.status_code} {resp.text}")
+        data = resp.json()
+        content = data["choices"][0]["message"]["content"]
+        return content.strip()
 
-    raw = llm.create_completion(paragraph_text, temperature=temperature, system_prompt=system_prompt)
-
-    return raw.strip()
+    raise RuntimeError("Unsupported LLM_PROVIDER. Use 'yandex' or 'openai'.")
 
 
 def save_to_csv(items: list, output_path: str):
@@ -150,6 +206,12 @@ def save_to_csv(items: list, output_path: str):
 
 
 if __name__ == "__main__":
+
+    try:
+        init_llm_provider()
+    except RuntimeError as exc:
+        print(f"Error: {exc}")
+        sys.exit(1)
 
     raw_items = extract_items_with_sections(str(DOCX_PATH))  # [(section, n, text), ...]
 
